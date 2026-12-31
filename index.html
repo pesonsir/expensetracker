@@ -75,6 +75,8 @@
   .backup { margin-top: 28px; }
   .backup p { color: var(--muted); font-size: 14px; margin: 6px 0 12px; }
   .backup .actions button { flex: 1; }
+  .backup form { margin-top: 12px; }
+  .backup form p { margin: 0; }
   .empty { color: var(--muted); margin: 0; }
   #toast { display: flex; align-items: center; justify-content: space-between; gap: 12px; position: fixed; left: 16px; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom)); max-width: 448px; margin: 0 auto; padding: 8px 8px 8px 16px; background: var(--text); color: var(--bg); border-radius: 12px; }
   #toast button { color: inherit; border-color: currentColor; }
@@ -131,6 +133,23 @@
     </div>
     <input type="file" id="file" accept=".txt,text/plain" aria-label="Backup file" hidden>
     <p id="backup-status" role="status"></p>
+  </section>
+
+  <section class="backup">
+    <h2>Automatic backup to GitHub</h2>
+    <form id="github-form">
+      <p>Saves a copy to your private GitHub repo after every change. The key stays on this device.</p>
+      <div>
+        <label for="token">GitHub access key</label>
+        <input id="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
+      <div class="actions"><button id="connect">Connect</button></div>
+    </form>
+    <p id="github-status" role="status"></p>
+    <div class="actions" id="github-actions" hidden>
+      <button type="button" id="sync">Save now</button>
+      <button type="button" id="disconnect">Disconnect</button>
+    </div>
   </section>
 </main>
 <div id="toast" role="status" hidden><span>Expense deleted</span><button type="button" id="undo">Undo</button></div>
@@ -201,6 +220,7 @@ function update(change) {
     return false;
   }
   render();
+  sync();
   return true;
 }
 
@@ -340,6 +360,7 @@ document.addEventListener('visibilitychange', () => {
   if (!editingId && $('date').value === defaultDate) $('date').value = now;
   defaultDate = now;
   render();
+  sync();
 });
 
 function count(n) {
@@ -360,6 +381,30 @@ function cleanItem(i) {
   };
 }
 
+function backupText(items) {
+  return JSON.stringify({ app: 'expensetracker', version: 1, items }, null, 1);
+}
+
+// Reads a backup, and throws if any part of it isn't valid.
+function parseBackup(text) {
+  const data = JSON.parse(text);
+  if (data.app !== 'expensetracker' || !Array.isArray(data.items)) throw new Error('Not a backup');
+  const items = data.items.map(cleanItem);
+  if (items.includes(null)) throw new Error('Damaged backup');
+  return items;
+}
+
+// Adds expenses that aren't here yet. Returns how many, or -1 if they could not be saved.
+function addMissing(found) {
+  let added = 0;
+  const saved = update(items => {
+    const known = new Map(items.map(i => [i.id, i]));
+    for (const item of found) if (!known.has(item.id)) { known.set(item.id, item); added++; }
+    return [...known.values()];
+  });
+  return saved ? added : -1;
+}
+
 $('backup').addEventListener('click', async () => {
   const status = $('backup-status');
   status.textContent = '';
@@ -368,7 +413,7 @@ $('backup').addEventListener('click', async () => {
   if (!items.length) { status.textContent = 'There are no expenses to save yet.'; return; }
 
   // A .txt file, because phones refuse to share .json files.
-  const file = new File([JSON.stringify({ app: 'expensetracker', version: 1, items }, null, 1)],
+  const file = new File([backupText(items)],
     `expenses-backup-${today()}.txt`, { type: 'text/plain' });
   if (matchMedia('(pointer: coarse)').matches && navigator.canShare && navigator.canShare({ files: [file] })) {
     try {
@@ -397,29 +442,180 @@ $('file').addEventListener('change', async () => {
   status.textContent = '';
   let found;
   try {
-    const data = JSON.parse(await file.text());
-    if (data.app !== 'expensetracker' || !Array.isArray(data.items)) throw new Error('Not a backup');
-    found = data.items.map(cleanItem);
-    if (found.includes(null)) throw new Error('Damaged backup');
+    found = parseBackup(await file.text());
   } catch (e) {
     status.textContent = 'That file is not a complete expenses backup. Nothing was changed.';
     return;
   } finally {
     $('file').value = '';
   }
-  let added = 0;
-  const saved = update(items => {
-    const known = new Map(items.map(i => [i.id, i]));
-    for (const item of found) if (!known.has(item.id)) { known.set(item.id, item); added++; }
-    return [...known.values()];
-  });
-  if (!saved) status.textContent = 'The backup could not be restored on this device.';
+  const added = addMissing(found);
+  if (added < 0) status.textContent = 'The backup could not be restored on this device.';
   else status.textContent = added ? `Restored ${count(added)}.` : 'Everything in that backup is already here.';
 });
 
+// ---- Automatic backup to GitHub ----
+// Saved under GITHUB_KEY: { token, sha: the version last seen on GitHub, sent: versions this device sent }.
+const GITHUB_KEY = 'expenses.github.v1';
+const REPO_API = 'https://api.github.com/repos/pesonsir/expenses-data';
+const FILE_API = REPO_API + '/contents/expenses.json';
+let syncing = false;
+let syncAgain = false;
+
+class SyncError extends Error {}
+
+function github() {
+  try { return JSON.parse(localStorage.getItem(GITHUB_KEY)); } catch (e) { return null; }
+}
+
+// Stops if the person disconnected or changed the key while a request was running.
+function patchGithub(token, changes) {
+  const now = github();
+  if (!now || now.token !== token) throw new SyncError('');
+  localStorage.setItem(GITHUB_KEY, JSON.stringify({ ...now, ...changes }));
+}
+
+function showGithub(message) {
+  const connected = Boolean(github());
+  $('github-form').hidden = connected;
+  $('github-actions').hidden = !connected;
+  $('github-status').textContent = message;
+}
+
+function toBase64(bytes) {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+// The id Git gives this exact content, so a save can be recognised even if GitHub's reply got lost.
+async function gitSha(bytes) {
+  const head = new TextEncoder().encode(`blob ${bytes.length}\0`);
+  const all = new Uint8Array(head.length + bytes.length);
+  all.set(head);
+  all.set(bytes, head.length);
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-1', all));
+  return [...hash].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function callGithub(token, url, options = {}) {
+  let response;
+  try {
+    response = await fetch(url, {
+      ...options, cache: 'no-store', signal: AbortSignal.timeout(20000),
+      headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json' },
+    });
+  } catch (e) {
+    throw new SyncError('Could not reach GitHub. Your expenses are safe on this device, and the app will try again.');
+  }
+  if (response.status === 401) throw new SyncError('GitHub did not accept the key. It may be mistyped, expired or cancelled. Disconnect, then connect with a new key.');
+  if (response.status >= 500 || response.status === 429) throw new SyncError('GitHub is busy. Your expenses are safe on this device, and the app will try again.');
+  return response;
+}
+
+async function pushToGithub() {
+  const { token } = github();
+  const noAccess = 'This key cannot save to expenses-data. It needs access to that repo, with Contents set to Read and write.';
+
+  // Expenses must never go to a repo that other people can read.
+  const repo = await callGithub(token, REPO_API);
+  if (!repo.ok) throw new SyncError(noAccess);
+  if ((await repo.json()).private !== true) throw new SyncError('Stopped: the expenses-data repo is public. Make it private first.');
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const bytes = new TextEncoder().encode(backupText(load()));
+    const local = await gitSha(bytes);
+    const state = github();
+    if (!state || state.token !== token) throw new SyncError('');
+
+    const current = await callGithub(token, FILE_API);
+    let remote = null;
+    if (current.ok) {
+      const file = await current.json();
+      remote = file.sha;
+      if (remote !== local && remote !== state.sha && !state.sent.includes(remote)) {
+        // Saved by another device, or before this one was set up: bring in what's missing here first.
+        let found;
+        try {
+          if (file.encoding !== 'base64') throw new Error('Too large');
+          const binary = atob(file.content.replace(/\s/g, ''));
+          found = parseBackup(new TextDecoder().decode(Uint8Array.from(binary, c => c.charCodeAt(0))));
+        } catch (e) {
+          throw new SyncError('The copy on GitHub could not be read, so it was left alone.');
+        }
+        patchGithub(token, {});
+        if (addMissing(found) < 0) throw new SyncError('The copy on GitHub could not be saved on this device.');
+        patchGithub(token, { sha: remote });
+        continue;
+      }
+    } else if (current.status !== 404) {
+      throw new SyncError(noAccess);
+    }
+
+    if (remote === local) {
+      patchGithub(token, { sha: local, sent: [] });
+      return;
+    }
+    patchGithub(token, { sent: [...state.sent, local].slice(-50) });
+    const put = await callGithub(token, FILE_API, {
+      method: 'PUT',
+      body: JSON.stringify({ message: 'Update expenses', content: toBase64(bytes), ...(remote ? { sha: remote } : {}) }),
+    });
+    if (put.status === 409 || put.status === 422) continue;
+    if (!put.ok) throw new SyncError(noAccess);
+    patchGithub(token, { sha: local, sent: [] });
+    // Go round again only if something changed while this was being sent.
+    if (await gitSha(new TextEncoder().encode(backupText(load()))) === local) return;
+  }
+  throw new SyncError('GitHub is busy. Your expenses are safe on this device, and the app will try again.');
+}
+
+async function sync() {
+  if (!github()) return;
+  if (syncing) { syncAgain = true; return; }
+  syncing = true;
+  showGithub('Saving to GitHub…');
+  let message;
+  do {
+    syncAgain = false;
+    try {
+      await pushToGithub();
+      message = 'All saved to GitHub at ' + new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) + '.';
+    } catch (e) {
+      message = e instanceof SyncError ? e.message : 'Could not save to GitHub. Your expenses are safe on this device.';
+    }
+  } while (syncAgain && github());
+  syncing = false;
+  showGithub(github() ? message : '');
+}
+
+$('github-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const token = $('token').value.trim();
+  if (!/^[\x21-\x7e]+$/.test(token)) { showGithub('Paste your GitHub access key first.'); return; }
+  try {
+    localStorage.setItem(GITHUB_KEY, JSON.stringify({ token, sha: null, sent: [] }));
+  } catch (e) {
+    showGithub('The key could not be saved on this device.');
+    return;
+  }
+  $('token').value = '';
+  sync();
+});
+
+$('sync').addEventListener('click', sync);
+
+$('disconnect').addEventListener('click', () => {
+  localStorage.removeItem(GITHUB_KEY);
+  showGithub('Disconnected. The key was removed from this device.');
+});
+
+window.addEventListener('online', sync);
 window.addEventListener('storage', render);
 resetForm();
 render();
+showGithub('');
+sync();
 
 // Not available when the file is opened straight from disk.
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
