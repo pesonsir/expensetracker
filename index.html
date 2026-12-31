@@ -72,6 +72,9 @@
   .row > span:first-child { min-width: 0; }
   .row small { display: block; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
   .row strong { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .backup { margin-top: 28px; }
+  .backup p { color: var(--muted); font-size: 14px; margin: 6px 0 12px; }
+  .backup .actions button { flex: 1; }
   .empty { color: var(--muted); margin: 0; }
   #toast { display: flex; align-items: center; justify-content: space-between; gap: 12px; position: fixed; left: 16px; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom)); max-width: 448px; margin: 0 auto; padding: 8px 8px 8px 16px; background: var(--text); color: var(--bg); border-radius: 12px; }
   #toast button { color: inherit; border-color: currentColor; }
@@ -118,6 +121,17 @@
   </div>
   <p class="empty" id="empty">No expenses this month. Saved ones show up here, and you can tap one to change it.</p>
   <ul id="list" hidden></ul>
+
+  <section class="backup">
+    <h2>Backup</h2>
+    <p>Your expenses are only on this device. Save a copy somewhere else, like your email or cloud storage.</p>
+    <div class="actions">
+      <button type="button" id="backup">Save a copy</button>
+      <button type="button" id="restore">Restore</button>
+    </div>
+    <input type="file" id="file" accept=".txt,text/plain" aria-label="Backup file" hidden>
+    <p id="backup-status" role="status"></p>
+  </section>
 </main>
 <div id="toast" role="status" hidden><span>Expense deleted</span><button type="button" id="undo">Undo</button></div>
 
@@ -326,6 +340,81 @@ document.addEventListener('visibilitychange', () => {
   if (!editingId && $('date').value === defaultDate) $('date').value = now;
   defaultDate = now;
   render();
+});
+
+function count(n) {
+  return n === 1 ? '1 expense' : n.toLocaleString('en-US') + ' expenses';
+}
+
+// Returns a clean copy of one expense from a backup file, or null if it isn't valid.
+function cleanItem(i) {
+  if (!i || typeof i.id !== 'string' || !i.id || !Object.hasOwn(LABELS, i.category)) return null;
+  if (!Number.isInteger(i.satang) || i.satang <= 0 || i.satang > 1e11) return null;
+  if (typeof i.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(i.date)) return null;
+  const day = new Date(i.date + 'T00:00:00Z');
+  if (isNaN(day) || day.toISOString().slice(0, 10) !== i.date) return null;
+  return {
+    id: i.id, satang: i.satang, category: i.category, date: i.date,
+    created: Number.isFinite(i.created) ? i.created : 0,
+    note: typeof i.note === 'string' ? i.note.slice(0, 100) : '',
+  };
+}
+
+$('backup').addEventListener('click', async () => {
+  const status = $('backup-status');
+  status.textContent = '';
+  let items;
+  try { items = load(); } catch (e) { status.textContent = 'Your saved expenses could not be read.'; return; }
+  if (!items.length) { status.textContent = 'There are no expenses to save yet.'; return; }
+
+  // A .txt file, because phones refuse to share .json files.
+  const file = new File([JSON.stringify({ app: 'expensetracker', version: 1, items }, null, 1)],
+    `expenses-backup-${today()}.txt`, { type: 'text/plain' });
+  if (matchMedia('(pointer: coarse)').matches && navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] });
+      status.textContent = `Shared a copy of ${count(items.length)}.`;
+      return;
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+    }
+  }
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(file);
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  status.textContent = `Downloading a copy of ${count(items.length)}.`;
+});
+
+$('restore').addEventListener('click', () => $('file').click());
+
+// Restoring only adds what is missing. It never changes or removes current expenses.
+$('file').addEventListener('change', async () => {
+  const status = $('backup-status');
+  const file = $('file').files[0];
+  if (!file) return;
+  status.textContent = '';
+  let found;
+  try {
+    const data = JSON.parse(await file.text());
+    if (data.app !== 'expensetracker' || !Array.isArray(data.items)) throw new Error('Not a backup');
+    found = data.items.map(cleanItem);
+    if (found.includes(null)) throw new Error('Damaged backup');
+  } catch (e) {
+    status.textContent = 'That file is not a complete expenses backup. Nothing was changed.';
+    return;
+  } finally {
+    $('file').value = '';
+  }
+  let added = 0;
+  const saved = update(items => {
+    const known = new Map(items.map(i => [i.id, i]));
+    for (const item of found) if (!known.has(item.id)) { known.set(item.id, item); added++; }
+    return [...known.values()];
+  });
+  if (!saved) status.textContent = 'The backup could not be restored on this device.';
+  else status.textContent = added ? `Restored ${count(added)}.` : 'Everything in that backup is already here.';
 });
 
 window.addEventListener('storage', render);

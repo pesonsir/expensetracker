@@ -4,7 +4,7 @@ A small app for typing in everyday expenses in Thai baht, by category: food, gas
 
 It is a static site with no build step. Hosted on GitHub Pages, it can be added to a phone's home screen and works offline. You can also open `index.html` straight from disk.
 
-Expenses are saved only in the browser you use, on that device. Clearing the browser's data deletes them.
+Expenses are saved only in the browser you use, on that device. Clearing the browser's data deletes them, so use **Save a copy** to keep a backup and **Restore** to load it.
 
 ## Test
 

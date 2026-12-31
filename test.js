@@ -1,5 +1,6 @@
 // Drives the real page at phone size. Run: node test.js [screenshot.png]
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { chromium } = require('playwright');
@@ -99,6 +100,58 @@ const { chromium } = require('playwright');
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
     assert.ok(overflow <= 0, 'no sideways scrolling');
     if (process.argv[2]) await page.screenshot({ path: process.argv[2], fullPage: true });
+
+    // Backup: save, lose one expense, change another, restore.
+    const status = page.locator('#backup-status');
+    const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('expenses.v1')));
+    const before = await stored();
+    const [download] = await Promise.all([page.waitForEvent('download'), page.click('#backup')]);
+    assert.equal(download.suggestedFilename(), 'expenses-backup-2027-02-01.txt');
+    const backup = fs.readFileSync(await download.path(), 'utf8');
+    const restore = text => page.setInputFiles('#file', { name: 'b.txt', mimeType: 'text/plain', buffer: Buffer.from(text) });
+
+    await rows.nth(0).click();
+    await page.click('#delete');
+    await rows.nth(0).click();
+    await page.fill('#amount', '900');
+    await page.click('#save');
+    await restore(backup);
+    await status.filter({ hasText: 'Restored 1 expense.' }).waitFor();
+    assert.equal(await page.textContent('#total'), '฿2,165', 'restores the lost one and keeps the newer edit');
+    await restore(backup);
+    await status.filter({ hasText: 'already here' }).waitFor();
+
+    const current = await stored();
+    const damaged = JSON.parse(backup);
+    damaged.items[1].date = '2027-02-31';
+    for (const bad of ['hello', 'null', '[]', '{"app":"other","items":[]}', JSON.stringify(damaged)]) {
+      await restore(bad);
+      await status.filter({ hasText: 'Nothing was changed' }).waitFor();
+      assert.deepEqual(await stored(), current);
+    }
+
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+    await page.click('#backup');
+    assert.match(await status.textContent(), /no expenses to save/);
+    await restore(backup);
+    await status.filter({ hasText: `Restored ${before.length} expenses.` }).waitFor();
+    assert.deepEqual(await stored(), before, 'a new phone gets everything back');
+
+    // On a phone, the copy goes to the share sheet.
+    const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+    const mobile = await phone.newPage();
+    await mobile.addInitScript(() => {
+      navigator.canShare = () => true;
+      navigator.share = async data => { window.shared = data.files[0].name; };
+    });
+    await mobile.goto(page.url());
+    await mobile.setInputFiles('#file', { name: 'b.txt', mimeType: 'text/plain', buffer: Buffer.from(backup) });
+    await mobile.locator('#list .row, #empty:visible').first().waitFor();
+    await mobile.locator('#backup-status', { hasText: 'Restored' }).waitFor();
+    await mobile.click('#backup');
+    await mobile.locator('#backup-status', { hasText: 'Shared a copy' }).waitFor();
+    assert.match(await mobile.evaluate(() => window.shared), /^expenses-backup-.*\.txt$/);
 
     await page.evaluate(() => localStorage.setItem('expenses.v1', 'broken'));
     await page.reload();
