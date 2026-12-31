@@ -27,7 +27,16 @@
     padding: calc(20px + env(safe-area-inset-top)) 16px calc(32px + env(safe-area-inset-bottom));
   }
   h1 { font-size: 24px; margin: 0 0 16px; }
-  h2 { font-size: 17px; margin: 28px 0 10px; }
+  h2 { font-size: 17px; margin: 0; }
+  .month { display: flex; align-items: center; justify-content: space-between; margin: 28px 0 10px; }
+  .month button { width: 46px; padding: 0; font-size: 22px; }
+  .month button:disabled { opacity: .35; cursor: default; }
+  .summary { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 12px; }
+  .summary p { margin: 0; color: var(--muted); font-size: 14px; }
+  #total { display: block; font-size: 32px; line-height: 1.25; overflow-wrap: anywhere; }
+  dl { margin: 12px 0 0; }
+  dl div { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; border-top: 1px solid var(--line); }
+  dd { margin: 0; font-variant-numeric: tabular-nums; }
   form, #list { background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
   form { padding: 16px; display: grid; gap: 16px; }
   label, legend { display: block; font-size: 14px; color: var(--muted); margin-bottom: 6px; padding: 0; }
@@ -91,8 +100,17 @@
     </div>
   </form>
 
-  <h2>Your expenses</h2>
-  <p class="empty" id="empty">Nothing here yet. Saved expenses will show up in this list. Tap one to change it.</p>
+  <div class="month">
+    <button type="button" id="prev" aria-label="Previous month">‹</button>
+    <h2 id="month" aria-live="polite"></h2>
+    <button type="button" id="next" aria-label="Next month">›</button>
+  </div>
+  <div class="summary">
+    <p>Total spent</p>
+    <strong id="total"></strong>
+    <dl id="breakdown"></dl>
+  </div>
+  <p class="empty" id="empty">No expenses this month. Saved ones show up here, and you can tap one to change it.</p>
   <ul id="list" hidden></ul>
 </main>
 <div id="toast" role="status" hidden><span>Expense deleted</span><button type="button" id="undo">Undo</button></div>
@@ -107,6 +125,8 @@ const $ = id => document.getElementById(id);
 let editingId = null;
 let deleted = null;
 let toastTimer;
+let month = today().slice(0, 7);
+let defaultDate = '';
 
 // Amounts are stored as whole satang (1 baht = 100 satang) so totals never drift.
 function parseAmount(text) {
@@ -130,6 +150,12 @@ function today() {
 function formatDate(iso) {
   const [y, m, d] = iso.split('-').map(Number);
   return new Date(y, m - 1, d).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function shiftMonth(ym, by) {
+  const [y, m] = ym.split('-').map(Number);
+  const n = y * 12 + m - 1 + by;
+  return String(Math.floor(n / 12)).padStart(4, '0') + '-' + String(n % 12 + 1).padStart(2, '0');
 }
 
 // Always read fresh, so a second open tab can't overwrite newer entries.
@@ -166,6 +192,26 @@ function render() {
     showError('Your saved expenses could not be read on this device.');
     return;
   }
+  // Arrows reach from the oldest expense to the newest one, and always include this month.
+  const months = [today().slice(0, 7), ...items.map(i => i.date.slice(0, 7))].sort();
+  $('prev').disabled = month <= months[0];
+  $('next').disabled = month >= months[months.length - 1];
+  const [y, m] = month.split('-').map(Number);
+  $('month').textContent = new Date(y, m - 1, 1).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+
+  items = items.filter(i => i.date.startsWith(month + '-'));
+  const sum = list => list.reduce((n, i) => n + i.satang, 0);
+  $('total').textContent = formatBaht(sum(items));
+  $('breakdown').replaceChildren(...CATEGORIES.map(([value, text]) => {
+    const line = document.createElement('div');
+    const name = document.createElement('dt');
+    const spent = document.createElement('dd');
+    name.textContent = text;
+    spent.textContent = formatBaht(sum(items.filter(i => i.category === value)));
+    line.append(name, spent);
+    return line;
+  }));
+
   items.sort((a, b) => b.date.localeCompare(a.date) || b.created - a.created);
   $('empty').hidden = items.length > 0;
   $('list').hidden = items.length === 0;
@@ -197,7 +243,7 @@ function setMode(id) {
 
 function resetForm() {
   $('form').reset();
-  $('date').value = today();
+  $('date').value = defaultDate = today();
   setMode(null);
 }
 
@@ -239,7 +285,10 @@ $('form').addEventListener('submit', event => {
   const saved = update(items => id && items.some(i => i.id === id)
     ? items.map(i => i.id === id ? { ...i, ...fields } : i)
     : [...items, { id: Date.now().toString(36) + Math.random().toString(36).slice(2), created: Date.now(), ...fields }]);
-  if (saved) resetForm();
+  if (!saved) return;
+  month = fields.date.slice(0, 7);
+  resetForm();
+  render();
 });
 
 $('cancel').addEventListener('click', resetForm);
@@ -258,6 +307,19 @@ $('delete').addEventListener('click', () => {
 
 $('undo').addEventListener('click', () => {
   if (update(items => [...items, deleted])) hideToast();
+});
+
+$('prev').addEventListener('click', () => { month = shiftMonth(month, -1); render(); });
+$('next').addEventListener('click', () => { month = shiftMonth(month, 1); render(); });
+
+// Left open overnight, the app should still default to the new day and month.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  const now = today();
+  if (month === defaultDate.slice(0, 7)) month = now.slice(0, 7);
+  if (!editingId && $('date').value === defaultDate) $('date').value = now;
+  defaultDate = now;
+  render();
 });
 
 window.addEventListener('storage', render);
